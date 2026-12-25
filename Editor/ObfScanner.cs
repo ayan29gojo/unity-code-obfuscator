@@ -28,7 +28,7 @@ namespace CodeObfuscator
     {
         // C# keywords + contextual keywords. A textual rename must never touch these: v2 turned
         // `where T : class` into `RapidUnit2 T : class` because `class\s+where` matched its type regex.
-        static readonly HashSet<string> CSharpKeywords = new HashSet<string>(StringComparer.Ordinal)
+        internal static readonly HashSet<string> CSharpKeywords = new HashSet<string>(StringComparer.Ordinal)
         {
             "abstract","as","base","bool","break","byte","case","catch","char","checked","class","const","continue","decimal",
             "default","delegate","do","double","else","enum","event","explicit","extern","false","finally","fixed","float","for",
@@ -239,6 +239,47 @@ namespace CodeObfuscator
                     });
                 }
 
+            // brand terms first (v5.1): readable aliases must not carry them
+            var asmdefNames = new List<string>();
+            foreach (var ad in res.asmdefFiles)
+            {
+                var nm = ObfRegex.Match(idx.Read(ad), "\"name\"\\s*:\\s*\"([^\"]+)\"");
+                string an = nm.Success ? nm.Groups[1].Value : Path.GetFileNameWithoutExtension(ad);
+                asmdefNames.Add(an);
+                res.asmdefNameToFile[an] = ad;
+            }
+            res.brandTerms = ObfBrand.ResolveTerms(s, asmdefNames, freq.Keys);
+
+            // ---------- v5.1: what the project sends to Firebase / analytics ----------
+            Prog("analytics", 0, 1);
+            ct.ThrowIfCancellationRequested();
+            protectedIds.UnionWith(ObfReadable.AdMobApi);
+            res.protectedIds = protectedIds;
+            var readable = new ObfReadable(s, res.brandTerms);
+            foreach (var pr in readable.problems) res.notes.Add("Word aliases: " + pr + ".");
+            ObfAnalyticsResult sent;
+            try { sent = ObfAnalytics.Analyze(raw, s.analyticsCalls, protectedIds, CrashlyticsInstalled(idx), ct); }
+            catch (Exception ex) when (!(ex is OperationCanceledException))
+            { sent = new ObfAnalyticsResult(); res.skipped.Add("analytics analysis | " + ex.GetType().Name + ": " + ex.Message); }
+            res.analyticsSpans = sent.spans;
+            res.crashlytics = sent.crashlytics;
+            var sentLiterals = new Dictionary<string, int>(StringComparer.Ordinal);   // whole literals that only name something in analytics
+            foreach (var sp in sent.spans.Values.SelectMany(l => l)) if (!sp.fragment) { sentLiterals.TryGetValue(sp.text, out int c); sentLiterals[sp.text] = c + 1; }
+            int OtherLit(string x) => Lit(x) - (sentLiterals.TryGetValue(x, out int c) ? c : 0);
+            string Why(string id) =>
+                sent.types.TryGetValue(id, out var tw) ? tw : sent.members.Contains(id) ? "its value is sent to analytics" : readable.IsSensitive(id) ? "sensitive name" : null;
+            if (s.readableScope != ObfReadableScope.Off)
+            {
+                var forbidden = new HashSet<string>(protectedIds, StringComparer.Ordinal); forbidden.UnionWith(Reserved); forbidden.UnionWith(CSharpKeywords);
+                gen.UseReadable(readable, forbidden);
+                gen.ReadableAll = s.readableScope == ObfReadableScope.Everything;
+                gen.ReadableObjects = sent.objectNames; gen.ReadableAssets = sent.assetNames;
+                gen.ReadableIds.UnionWith(sent.types.Keys); gen.ReadableIds.UnionWith(sent.members);
+                if (s.readableScope >= ObfReadableScope.AnalyticsAndSensitive) gen.ReadableIds.UnionWith(freq.Keys.Where(readable.IsSensitive));
+                if (sent.crashlytics && s.readableCrashClasses)
+                    foreach (var t in code.Values) foreach (Match m in ObfRegex.Matches(t, @"(?<![\w.])(?:class|struct|interface|record)\s+([A-Za-z_]\w*)")) gen.ReadableIds.Add(m.Groups[1].Value);
+            }
+
             var seen = new HashSet<string>();
             bool Add(RenameEntry e) { if (!seen.Add(e.category + "|" + e.oldName)) return false; res.entries.Add(e); return true; }
 
@@ -262,11 +303,13 @@ namespace CodeObfuscator
             Prog("types", 0, 1);
             ct.ThrowIfCancellationRequested();
             var classNames = new HashSet<string>();
+            var ownTypes = new HashSet<string>(StringComparer.Ordinal);   // v5.1: also those that keep their name (a SaveData class exists in some package, its JSON fields are still ours)
             var typeRe = ObfRegex.New(@"(?<![\w.])(?:class|struct|interface|enum|record)\s+([A-Za-z_]\w*)");
             foreach (var kv in code)
                 foreach (Match m in typeRe.Matches(kv.Value))
                 {
                     string name = m.Groups[1].Value;
+                    ownTypes.Add(name);
                     if (Reserved.Contains(name) || name.EndsWith("Attribute") || Protected(name)) continue;
                     classNames.Add(name);
                     bool primary = Path.GetFileNameWithoutExtension(kv.Key) == name;
@@ -274,7 +317,8 @@ namespace CodeObfuscator
                     {
                         category = ObfCategory.Class, oldName = name, newName = gen.ForClass(name),
                         primaryPath = kv.Key, occurrences = Count(name), risk = ObfRisk.Low,
-                        note = primary ? "primary type — .cs file renamed too (GUID kept)" : ""
+                        note = (primary ? "primary type — .cs file renamed too (GUID kept)" : "")
+                             + (gen.IsReadable(name) ? (primary ? "; " : "") + "readable alias: " + (Why(name) ?? (sent.crashlytics ? "appears in Crashlytics reports" : "all names")) : "")
                     });
                 }
 
@@ -288,7 +332,7 @@ namespace CodeObfuscator
             var jsonTypes = new HashSet<string>(StringComparer.Ordinal);
             var jsonCallRe = ObfRegex.New(@"\b(?:FromJson|FromJsonOverwrite|DeserializeObject|DeserializeAnonymousType|SerializeObject|ToObject|Populate|Deserialize|Serialize)\s*<([^()]+?)>\s*\(");
             var jsonWordRe = ObfRegex.New(@"\b(?:JsonUtility|JsonConvert|JsonSerializer|FromJson|DeserializeObject|SerializeObject|MiniJSON|JObject|JsonMapper)\b");
-            void AddJsonTypeArg(string arg) { foreach (Match im in ObfRegex.Matches(arg, @"[A-Za-z_]\w*")) if (classNames.Contains(im.Value)) jsonTypes.Add(im.Value); }
+            void AddJsonTypeArg(string arg) { foreach (Match im in ObfRegex.Matches(arg, @"[A-Za-z_]\w*")) if (ownTypes.Contains(im.Value)) jsonTypes.Add(im.Value); }
             var wrapperNames = new HashSet<string>(StringComparer.Ordinal);
             var genericMethodRe = ObfRegex.New(@"(?<![\w.])([A-Za-z_]\w*)\s*<\s*T\w*\s*>\s*\([^)]*\)[^{;]*\{");
             foreach (var kv in code)
@@ -308,15 +352,31 @@ namespace CodeObfuscator
             }
             var typeBodyRe = ObfRegex.New(@"(?<![\w.])(?:class|struct)\s+([A-Za-z_]\w*)\b[^{;]*\{");
             var typeBodies = new Dictionary<string, string>(StringComparer.Ordinal);
+            var savedTypes = new HashSet<string>(ObfRegex.Matches(allCode, @"\[\s*(?:System\.)?Serializable\s*[\],][^{;]*?\b(?:class|struct)\s+([A-Za-z_]\w*)").Cast<Match>().Select(m => m.Groups[1].Value), StringComparer.Ordinal);
             foreach (var kv in code)
                 foreach (Match m in typeBodyRe.Matches(kv.Value))
                 {
                     string tn = m.Groups[1].Value;
                     string body = BraceBody(kv.Value, m.Index + m.Length - 1);
                     if (!typeBodies.ContainsKey(tn)) typeBodies[tn] = body;
-                    if (ObfRegex.IsMatch(body, @"\[(?:Json\w*|DataContract|DataMember|Preserve)\b") || ObfRegex.IsMatch(tn, @"(Dto|DTO|Envelope|Request|Response|Payload|Wire)$"))
-                        if (classNames.Contains(tn)) jsonTypes.Add(tn);
+                    if (ObfRegex.IsMatch(body, @"\[(?:Json\w*|DataContract|DataMember|Preserve|Firestore\w*|XmlElement|XmlAttribute|Key|ProtoMember)\b") || ObfRegex.IsMatch(tn, @"(Dto|DTO|Envelope|Request|Response|Payload|Wire)$"))
+                        if (ownTypes.Contains(tn)) jsonTypes.Add(tn);
                 }
+            // v5.1: objects that are only WRITTEN (ToJson(user) → Realtime Database, a save file) are bound to their field names too,
+            // and so is everything a binary / XML / ES3 save file stores
+            foreach (var kv in code)
+            {
+                foreach (Match m in ObfRegex.Matches(kv.Value, @"\b(?:ToJson|SerializeObject)\s*\(\s*(new\s+)?([A-Za-z_]\w*)"))
+                {
+                    string w = m.Groups[2].Value;
+                    if (ownTypes.Contains(w)) jsonTypes.Add(w);
+                    else if (w == "this") foreach (Match tm in typeBodyRe.Matches(kv.Value)) { if (ownTypes.Contains(tm.Groups[1].Value)) jsonTypes.Add(tm.Groups[1].Value); }
+                    else foreach (Match dm in ObfRegex.Matches(kv.Value, @"\b([A-Za-z_]\w*)(?:\s*<[^<>;()]*>)?(?:\[\])?\s+" + Regex.Escape(w) + @"\b|\b" + Regex.Escape(w) + @"\s*=\s*new\s+([A-Za-z_]\w*)"))
+                            foreach (var tn in new[] { dm.Groups[1].Value, dm.Groups[2].Value }) if (ownTypes.Contains(tn)) jsonTypes.Add(tn);
+                }
+                if (ObfRegex.IsMatch(kv.Value, @"\b(?:BinaryFormatter|XmlSerializer|DataContractSerializer|MessagePackSerializer|ES3|SerializationUtility)\b"))
+                    foreach (Match m in ObfRegex.Matches(kv.Value, @"[A-Za-z_]\w*")) if (savedTypes.Contains(m.Value) && ownTypes.Contains(m.Value)) jsonTypes.Add(m.Value);
+            }
             // transitive closure over the identifiers used inside each JSON type's body (field types, generic args, nested types)
             var jsonQueue = new Queue<string>(jsonTypes);
             while (jsonQueue.Count > 0)
@@ -325,7 +385,7 @@ namespace CodeObfuscator
                 string tn = jsonQueue.Dequeue();
                 if (!typeBodies.TryGetValue(tn, out var body)) continue;
                 foreach (Match im in ObfRegex.Matches(body, @"[A-Za-z_]\w*"))
-                    if (classNames.Contains(im.Value) && jsonTypes.Add(im.Value)) jsonQueue.Enqueue(im.Value);
+                    if (ownTypes.Contains(im.Value) && jsonTypes.Add(im.Value)) jsonQueue.Enqueue(im.Value);
             }
             var jsonFieldNames = new HashSet<string>(StringComparer.Ordinal);
             foreach (var tn in jsonTypes)
@@ -337,6 +397,15 @@ namespace CodeObfuscator
                 // fields without an access modifier (`string enc;`) are not found by the finder but are still JSON-bound
                 foreach (Match m in ObfRegex.Matches(body, @"(?m)^[ \t]*(?:public|internal|private|protected)?[ \t]*(?:readonly[ \t]+)?[\w.<>\[\],?]+[ \t]+([A-Za-z_]\w*)[ \t]*(?:=[^;]*)?;"))
                     jsonFieldNames.Add(m.Groups[1].Value);
+                // v5.1: … nor are fields that share a line ("{ public int gems; public string token; }", "int a, b;")
+                foreach (var stmt in body.Split(';', '{', '}'))
+                {
+                    string st = Regex.Replace(Regex.Replace(stmt, @"\[[^\]]*[A-Za-z][^\]]*\]", " "), @"=[^,]*", " ").Trim();
+                    var fm = Regex.Match(st, @"^[A-Za-z_][\w.<>\[\],?\s]*[\w>\]?]\s+([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)$");
+                    if (fm.Success) foreach (var fn in fm.Groups[1].Value.Split(',')) jsonFieldNames.Add(fn.Trim());
+                }
+                foreach (Match m in ObfRegex.Matches(body, @"[\w>\]?]\s+([A-Za-z_]\w*)\s*\{\s*(?:\[[^\]]*\]\s*)?(?:get|set|private|protected|internal)\b"))
+                    jsonFieldNames.Add(m.Groups[1].Value);   // properties: Newtonsoft, Firestore
             }
             res.notes.Add(jsonTypes.Count + " JSON-bound type(s) found — their " + jsonFieldNames.Count + " field name(s) are kept (mapped from JSON by name).");
 
@@ -366,13 +435,49 @@ namespace CodeObfuscator
             }
             var enumBodyRe = ObfRegex.New(@"(?<![\w.])enum\s+([A-Za-z_]\w*)[^{;]*\{");
             var enumMemberRe = ObfRegex.New(@"(?:^|,|\{)\s*(?:\[[^\]\n]*\]\s*)*([A-Za-z_]\w*)\s*(?:=|,|\}|$)", RegexOptions.Multiline);
+            // v5.1: why a member name must not be renamed although it is sent / sensitive (null = safe)
+            var enumMembers = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var t in code.Values) foreach (Match m in enumBodyRe.Matches(t)) foreach (Match mm in enumMemberRe.Matches(BraceBody(t, m.Index + m.Length - 1))) enumMembers.Add(mm.Groups[1].Value);
+            var unsyncable = CollectUnsyncable(code.Values, idx);
+            string WhyKept(string id) =>
+                  protectedIds.Contains(id) ? "also exists in SDK / engine / .NET code (or is an attribute name)"
+                : reflectedNames.Contains(id) || jsonKeys.Contains(id) || jsonFieldNames.Contains(id) ? "read back by name at runtime (save data / JSON / reflection)"
+                : unsyncable.TryGetValue(id, out var uw) ? uw
+                : OtherLit(id) > 0 || jsonStrings.Contains(id) ? "also used as a plain string"
+                : sent.nameofElsewhere.ContainsKey(id) ? "nameof(" + id + ") is used outside analytics (save key, lookup …)" : null;
+            void KeptMember(ObfCategory cat, string id, string path, string why) => Add(new RenameEntry
+            {
+                category = cat, reviewOnly = true, risk = ObfRisk.High, oldName = id, newName = "(manual)", primaryPath = path, occurrences = Count(id), note = why + " — name kept"
+            });
+            void Keep(string id, string path, string why) => Add(new RenameEntry
+            {
+                category = ObfCategory.AnalyticsReview, reviewOnly = true, risk = ObfRisk.High, oldName = id, newName = "(manual)", primaryPath = path,
+                occurrences = Count(id), note = (Why(id) ?? "sent to analytics") + ", but " + why + " — name kept"
+            });
+
             foreach (var kv in code)
                 foreach (Match m in enumBodyRe.Matches(kv.Value))
                 {
                     string body = BraceBody(kv.Value, m.Index + m.Length - 1);
+                    string enumName = m.Groups[1].Value;
+                    bool sentEnum = s.renameSensitive && sent.enums.Contains(enumName);
+                    bool parsed = sentEnum && ObfRegex.IsMatch(allCode, @"\bEnum\s*\.\s*(?:Try)?Parse\s*(?:<\s*" + enumName + @"\s*>|\(\s*typeof\s*\(\s*" + enumName + @"\s*\))");
                     foreach (Match mm in enumMemberRe.Matches(body))
                     {
                         string member = mm.Groups[1].Value;
+                        if (sentEnum && !Reserved.Contains(member) && !classNames.Contains(member) && !CSharpKeywords.Contains(member))
+                        {
+                            string kept = ObfReadable.AdFormats.Contains(member) ? "it is an AdMob ad format" : parsed ? enumName + " is parsed back from text (Enum.Parse)" : WhyKept(member)
+                                ?? (qualifiers.TryGetValue(member, out var qs) && qs.Any(x => !enumNames.Contains(x)) ? "another type has a member of that name" : null);
+                            if (kept != null) { Keep(member, kv.Key, kept); continue; }
+                            gen.ReadableIds.Add(member);
+                            Add(new RenameEntry
+                            {
+                                category = ObfCategory.SensitiveName, oldName = member, newName = gen.ForEnumMember(member), primaryPath = kv.Key, occurrences = Count(member),
+                                risk = ObfRisk.Medium, note = "value of " + enumName + ", which is sent to analytics as text — serialized as int (safe)"
+                            });
+                            continue;
+                        }
                         if (Reserved.Contains(member) || classNames.Contains(member) || Protected(member)) continue;
                         // if the member is ever qualified by something that is not one of our enums, another type owns
                         // a member with the same name (e.g. TextAnchor.MiddleCenter) — textual rename would hit it too.
@@ -388,6 +493,69 @@ namespace CodeObfuscator
                         });
                     }
                 }
+
+            // ---------- 4b. sent + sensitive members (v5.1) ----------
+            // Fields and Methods are off by default, so AddCoins, isPremiumUser and purchaseToken used to ship as they are.
+            // Whatever is sent to analytics or carries a sensitive word is renamed regardless of those toggles — only names the
+            // project declares itself, and only when nothing reads them back by text.
+            var sensitiveDone = new HashSet<string>(res.entries.Where(e => e.category == ObfCategory.SensitiveName).Select(e => e.oldName), StringComparer.Ordinal);
+            if (s.renameSensitive)
+            {
+                var spaces = new HashSet<string>(res.entries.Where(e => e.category == ObfCategory.Namespace).Select(e => e.oldName), StringComparer.Ordinal);
+                var firstIn = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var kv in code) foreach (Match m in ObfRegex.Matches(kv.Value, @"[A-Za-z_]\w*")) if (!firstIn.ContainsKey(m.Value)) firstIn[m.Value] = kv.Key;
+                foreach (var id in freq.Keys.OrderBy(k => k, StringComparer.Ordinal))
+                {
+                    if (id.Length < 3 || CSharpKeywords.Contains(id) || Reserved.Contains(id) || classNames.Contains(id) || spaces.Contains(id) || sensitiveDone.Contains(id)) continue;
+                    if (!sent.members.Contains(id) && !readable.IsSensitive(id)) continue;
+                    if (!sent.declared.Contains(id)) continue;                                        // not ours (SDK member, platform-only API)
+                    string firstFile = firstIn.TryGetValue(id, out var ff) ? ff : "";
+                    string kept = WhyKept(id) ?? (enumMembers.Contains(id) ? "an enum value has the same name and may be shown or stored as text" : null);
+                    if (kept != null) { Keep(id, firstFile, kept); continue; }
+                    Add(new RenameEntry
+                    {
+                        category = ObfCategory.SensitiveName, oldName = id, newName = char.IsUpper(id[0]) ? gen.ForMethod(id) : gen.ForField(id), primaryPath = firstFile, occurrences = Count(id),
+                        risk = ObfRisk.Medium, note = Why(id) + " — whole-word identifier; [FormerlySerializedAs] injected where serialized, UnityEvent / AnimationEvent bindings synced"
+                    });
+                    sensitiveDone.Add(id);
+                }
+            }
+
+            // ---------- 4c. names sent to analytics (string literals, by position) ----------
+            if (sent.spans.Count > 0)
+            {
+                var all = sent.spans.SelectMany(kv => kv.Value.Select(sp => new { path = kv.Key, sp })).ToList();
+                var taken = new HashSet<string>(all.Select(x => x.sp.text), StringComparer.Ordinal);
+                foreach (var g in all.GroupBy(x => new { x.sp.text, ev = x.sp.role == ObfNameRole.Event }).OrderBy(g => g.Key.text, StringComparer.Ordinal))
+                {
+                    var role = g.Any(x => x.sp.role == ObfNameRole.UserProperty) ? ObfNameRole.UserProperty : g.First().sp.role;
+                    bool fragment = g.All(x => x.sp.fragment), standard = !fragment && ObfReadable.IsStandard(g.Key.text, role);
+                    if (ObfReadable.IsAdMob(g.Key.text, role, fragment))
+                    {
+                        Add(new RenameEntry
+                        {
+                            category = g.Key.ev ? ObfCategory.AnalyticsEvent : ObfCategory.AnalyticsParam, reviewOnly = true, risk = ObfRisk.High, oldName = g.Key.text, newName = "(manual)",
+                            primaryPath = g.First().path, occurrences = g.Count(), note = "Google AdMob name — always kept exactly as in Google's docs"
+                        });
+                        continue;
+                    }
+                    string alias = readable.ForString(g.Key.text, role, fragment, taken);
+                    if (alias == g.Key.text) continue;
+                    Add(new RenameEntry
+                    {
+                        category = g.Key.ev ? ObfCategory.AnalyticsEvent : ObfCategory.AnalyticsParam, oldName = g.Key.text, newName = alias, primaryPath = g.First().path,
+                        occurrences = g.Count(), enabled = !standard, optIn = standard, risk = standard ? ObfRisk.High : role == ObfNameRole.UserProperty ? ObfRisk.Medium : ObfRisk.Low,
+                        note = standard ? "standard Firebase name — feeds built-in reports (revenue, funnels, Google Ads) — left disabled"
+                             : role == ObfNameRole.UserProperty ? "user property — audiences / Remote Config conditions that target it must use the new name"
+                             : fragment ? "part of a name that is put together at runtime" : "reported under the new name from this build on"
+                    });
+                }
+            }
+            foreach (var rv in sent.reviews)
+                Add(new RenameEntry { category = ObfCategory.AnalyticsReview, reviewOnly = true, risk = ObfRisk.High, oldName = rv[0], newName = "(manual)", primaryPath = rv[1], note = rv[2] });
+            res.notes.Add("Analytics: " + sent.calls + " SDK call(s), " + res.entries.Count(e => e.category == ObfCategory.AnalyticsEvent || e.category == ObfCategory.AnalyticsParam) + " event / parameter name(s), "
+                          + sent.types.Count + " class(es) and " + sent.enums.Count + " enum(s) that are seen in analytics; " + sensitiveDone.Count + " sent or sensitive member(s)."
+                          + (sent.crashlytics ? s.readableCrashClasses ? " Crashlytics found: every class gets a readable alias." : " Crashlytics found: classes outside analytics keep random names and will show up like that in crash reports." : ""));
 
             // ---------- 5 + 6. methods and fields (linear declaration finder) ----------
             Prog("methods & fields", 0, 1);
@@ -407,9 +575,11 @@ namespace CodeObfuscator
                     if (d.kind == ObfCSharpText.DeclKind.Method)
                     {
                         string name = d.name;
+                        if (sensitiveDone.Contains(name)) continue;
                         if (Reserved.Contains(name) || classNames.Contains(name) || interfaceMembers.Contains(name) || Protected(name)) continue;
                         if (CtrlKeywords.Contains(name) || name.StartsWith("get_") || name.StartsWith("set_")) continue;
                         if (reflectedNames.Contains(name)) { dataBoundHits++; continue; } // GetMethod("name") somewhere
+                        if (unsyncable.TryGetValue(name, out var um)) { KeptMember(ObfCategory.Method, name, kv.Key, um); continue; }
                         if (!Add(new RenameEntry
                         {
                             category = ObfCategory.Method, oldName = name, newName = gen.ForMethod(name),
@@ -424,14 +594,20 @@ namespace CodeObfuscator
             foreach (var pf in pendingFields)
             {
                 var d = pf.Value; string name = d.name;
+                if (sensitiveDone.Contains(name))
+                {
+                    if (!d.modifiers.Contains("static") && !d.modifiers.Contains("const") && !d.modifiers.Contains("event") && (d.isPublic || d.attributes.Contains("SerializeField") || d.attributes.Contains("SerializeReference"))) res.serializedFieldNames.Add(name);
+                    continue;
+                }
                 if (Reserved.Contains(name) || classNames.Contains(name) || methodNames.Contains(name) || interfaceMembers.Contains(name) || Protected(name)) continue;
                 if (CtrlKeywords.Contains(name)) continue;
                 // read back by name at runtime: JSON mapping (field of a JSON-bound type, or a key that exists in a
                 // project data file) or reflection (GetField("name")) — a textual rename would empty / null it
                 if (jsonFieldNames.Contains(name) || jsonKeys.Contains(name) || reflectedNames.Contains(name)) { dataBoundHits++; continue; }
+                if (unsyncable.TryGetValue(name, out var uf)) { KeptMember(ObfCategory.Field, name, pf.Key, uf); continue; }   // v5.1: 'int a, b;' used to lose b's inspector value
                 bool isEvent = d.modifiers.Contains("event");
                 bool serialized = !isEvent && ((d.isPublic && !d.modifiers.Contains("static") && !d.modifiers.Contains("const") && !d.modifiers.Contains("readonly"))
-                                  || d.attributes.Contains("SerializeField"));
+                                  || d.attributes.Contains("SerializeField") || d.attributes.Contains("SerializeReference"));
                 if (serialized) res.serializedFieldNames.Add(name);
                 Add(new RenameEntry
                 {
@@ -547,6 +723,11 @@ namespace CodeObfuscator
             ct.ThrowIfCancellationRequested();
             var sceneLoadRe = ObfRegex.New(@"(?:LoadScene|LoadSceneAsync|LoadLevel|LoadLevelAsync|LoadLevelAdditive)\s*\(\s*""([^""\n]+)""");
             var sceneStrings = new HashSet<string>(raw.Values.SelectMany(t => sceneLoadRe.Matches(t).Cast<Match>().Select(m => m.Groups[1].Value)));
+            string AssetAlias(string stem, bool isScene)
+            {
+                bool was = gen.ReadableAssets; gen.ReadableAssets |= isScene && sent.sceneNames;
+                string r = gen.ForAssetLeaf(stem); gen.ReadableAssets = was; return r;
+            }
             foreach (var ap in allIncludedAssets)
             {
                 string ext = Path.GetExtension(ap);
@@ -560,7 +741,7 @@ namespace CodeObfuscator
                 bool atlasPage = atlasPages.Contains(Path.GetFileName(ap));
                 Add(new RenameEntry
                 {
-                    category = ObfCategory.AssetFile, oldName = ap, newName = KeepCompoundExt(stem, gen.ForAssetLeaf(stem)),
+                    category = ObfCategory.AssetFile, oldName = ap, newName = KeepCompoundExt(stem, AssetAlias(stem, isScene)),
                     primaryPath = ap, occurrences = lit, enabled = !nameUsedInCode && !atlasPage,
                     risk = nameUsedInCode || atlasPage ? ObfRisk.High : isScene ? ObfRisk.Medium : ObfRisk.Low,
                     note = atlasPage ? "Spine atlas page — the texture name must match the .atlas page line — left disabled"
@@ -574,15 +755,6 @@ namespace CodeObfuscator
             // ==========================================================================================
             Prog("brand terms", 0, 1);
             ct.ThrowIfCancellationRequested();
-            var asmdefNames = new List<string>();
-            foreach (var ad in res.asmdefFiles)
-            {
-                var nm = ObfRegex.Match(idx.Read(ad), "\"name\"\\s*:\\s*\"([^\"]+)\"");
-                string an = nm.Success ? nm.Groups[1].Value : Path.GetFileNameWithoutExtension(ad);
-                asmdefNames.Add(an);
-                res.asmdefNameToFile[an] = ad;
-            }
-            res.brandTerms = ObfBrand.ResolveTerms(s, asmdefNames, freq.Keys);
             var terms = res.brandTerms;
             var nsMapNow = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var e in res.entries) if (e.category == ObfCategory.Namespace && e.enabled) nsMapNow[e.oldName] = e.newName;
@@ -614,7 +786,7 @@ namespace CodeObfuscator
             int sweepAdded = 0, sweepBlocked = 0;
             if (s.sweepBrandIdentifiers && terms.Count > 0)
             {
-                var already = new HashSet<string>(res.entries.Where(e => !e.reviewOnly).Select(e => e.oldName), StringComparer.Ordinal);
+                var already = new HashSet<string>(res.entries.Where(e => !e.reviewOnly && s.CategoryOn(e.category)).Select(e => e.oldName), StringComparer.Ordinal);   // v5.1: an entry of a category that is OFF renames nothing
                 foreach (var id in freq.Keys.OrderBy(k => k, StringComparer.Ordinal))
                 {
                     if (id.Length < 4 || CSharpKeywords.Contains(id) || Reserved.Contains(id) || already.Contains(id)) continue;
@@ -625,6 +797,7 @@ namespace CodeObfuscator
                     if (protectedIds.Contains(id)) why = "also exists in SDK / engine / .NET code (or is an attribute name) — rename by hand";
                     else if (reflectedNames.Contains(id) || jsonKeys.Contains(id) || jsonFieldNames.Contains(id)) why = "read back by name at runtime (reflection / JSON key) — rename by hand together with the data";
                     else if (Lit(id) > 0) why = "also used as a plain string in code — rename by hand";
+                    else if (unsyncable.TryGetValue(id, out var uw)) why = uw + " — rename by hand";
                     if (why != null)
                     {
                         sweepBlocked++;
@@ -704,8 +877,45 @@ namespace CodeObfuscator
                           + frameworkNames + " framework names reserved).");
             res.notes.Add(dataBoundHits + " member name(s) kept because they are read back by name at runtime (JSON keys in " + jsonKeys.Count
                           + " data-file keys, reflection GetMethod/GetField strings, enum names used as strings).");
+            foreach (var e in res.entries)
+                if (!e.reviewOnly && (gen.IsReadable(e.oldName) || (e.category == ObfCategory.SceneObject && gen.ReadableObjects) || (e.category == ObfCategory.AssetFile && (gen.ReadableAssets || sent.sceneNames && e.oldName.EndsWith(".unity")))))
+                    res.readableWhy[e.category + "|" + e.oldName] = Why(e.oldName) ?? (e.category == ObfCategory.SceneObject || e.category == ObfCategory.AssetFile ? "object names are sent to analytics" : sent.crashlytics ? "appears in Crashlytics reports" : "readable names for everything");
+            foreach (var kv in gen.Aliases) res.aliasKeys[kv.Key] = kv.Value;
             Prog("done", 1, 1);
             return res;
+        }
+
+        static bool CrashlyticsInstalled(ObfProjectIndex idx)
+        {
+            if (idx.files.Any(f => f.path.IndexOf("Crashlytics", StringComparison.OrdinalIgnoreCase) >= 0)) return true;
+            try { return File.ReadAllText(idx.projectRoot + "/Packages/manifest.json").Contains("firebase.crashlytics"); } catch { return false; }
+        }
+
+        /// Members whose new name could not follow into serialized data: renaming them would silently lose inspector values or bindings.
+        static Dictionary<string, string> CollectUnsyncable(IEnumerable<string> code, ObfProjectIndex idx)
+        {
+            var d = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var t in code)
+            {
+                // [field: SerializeField] public int Coins { get; } is stored as <Coins>k__BackingField
+                foreach (Match m in ObfRegex.Matches(t, @"\[\s*field\s*:[^\]]*Serialize(?:Field|Reference)[^{;]*?([A-Za-z_]\w*)\s*\{")) d[m.Groups[1].Value] = "serialized through its auto-property backing field";
+                // public int a, b; — one attribute cannot carry two former names
+                foreach (var decl in ObfCSharpText.FindDeclarations(t))
+                {
+                    if (!decl.multiDeclarator || decl.kind != ObfCSharpText.DeclKind.Field || decl.modifiers.Contains("static") || decl.modifiers.Contains("const")) continue;
+                    if (!decl.isPublic && !decl.attributes.Contains("Serialize")) continue;
+                    int end = t.IndexOf(';', decl.insertAt); if (end < 0) continue;
+                    foreach (Match m in ObfRegex.Matches(t.Substring(decl.insertAt, end - decl.insertAt), @"([A-Za-z_]\w*)\s*(?=,|=|$)")) d[m.Groups[1].Value] = "declared together with other serialized fields (split 'int a, b;')";
+                }
+            }
+            foreach (var f in idx.files)
+            {
+                if (f.isMeta && f.path.EndsWith(".fbx.meta", StringComparison.OrdinalIgnoreCase))
+                    foreach (Match m in ObfRegex.Matches(idx.Read(f.path), @"\bfunctionName:\s*([A-Za-z_]\w*)")) d[m.Groups[1].Value] = "called by an animation event of an imported model";
+                else if (!f.excluded && (f.ext == ".uxml" || f.ext == ".inputactions" || f.ext == ".playable"))
+                    foreach (Match m in ObfRegex.Matches(idx.Read(f.path), @"[A-Za-z_]\w{2,}")) if (!d.ContainsKey(m.Value)) d[m.Value] = "mentioned in " + f.path.Substring(f.path.LastIndexOf('/') + 1);
+            }
+            return d;
         }
 
         /// Attribute names `[Foo(` / `[Foo]` and their named arguments `order = 1` in our own code.

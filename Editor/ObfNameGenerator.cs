@@ -61,6 +61,31 @@ namespace CodeObfuscator
             "Gather","Store","Update","Track","Route","Wrap","Scale","Compose","Init","Sync","Collect","Map"
         };
 
+        // ---- v5.1: names seen in analytics (and sensitive ones) get a readable alias instead of a random one ----
+        ObfReadable _readable;
+        HashSet<string> _forbidden = new HashSet<string>();
+        readonly Dictionary<string, string> _aliases = new Dictionary<string, string>();
+        public readonly HashSet<string> ReadableIds = new HashSet<string>();
+        public bool ReadableAll, ReadableObjects, ReadableAssets;
+        /// Ledger key -> alias of every readable name handed out ("id:ShopPanel" -> "StoreBoard").
+        public IReadOnlyDictionary<string, string> Aliases => _aliases;
+        public bool IsReadable(string old) => _readable != null && (ReadableAll || ReadableIds.Contains(old));
+
+        /// forbidden: framework / SDK / Unity-message names an alias must not collide with (a class called Stage or Order is likely to).
+        public void UseReadable(ObfReadable readable, HashSet<string> forbidden) { _readable = readable; _forbidden = forbidden; }
+
+        string PickReadable(string key, string old, bool identifier)
+        {
+            string lk = identifier ? "id:" + old : key;
+            foreach (var c in _readable.Candidates(lk, old, identifier))
+            {
+                if (c == old || (identifier && _forbidden.Contains(c)) || !_used.Add(c)) continue;
+                _aliases[lk] = c;
+                return _cache[key] = c;
+            }
+            return null;
+        }
+
         public void Reserve(IEnumerable<string> existing)
         {
             foreach (var n in existing) if (!string.IsNullOrEmpty(n)) _used.Add(n);
@@ -92,6 +117,18 @@ namespace CodeObfuscator
         string Pick(string key, System.Func<int, string> build)
         {
             if (_cache.TryGetValue(key, out var v)) return v;
+            if (_readable != null)
+            {
+                bool go = key.StartsWith("go:"), asset = key.StartsWith("as:"), pref = key.StartsWith("ky:");
+                bool wanted = go ? ReadableAll || ReadableObjects : asset ? ReadableAll || ReadableAssets : !pref && IsReadable(key);
+                if (wanted)
+                {
+                    string old = go || asset ? key.Substring(3) : key;
+                    int dot = asset ? old.IndexOf('.') : -1; if (dot > 0) old = old.Substring(0, dot);   // "Leo.skel": the caller keeps the compound extension
+                    string r = PickReadable(key, old, !go && !asset);
+                    if (r != null) return r;
+                }
+            }
             int seed = Hash(key);
             string first = null;
             for (int i = 0; i < k_Attempts; i++)

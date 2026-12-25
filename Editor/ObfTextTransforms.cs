@@ -19,6 +19,10 @@ namespace CodeObfuscator
         public Dictionary<string, string> nsMap, classMap, enumMap, methodMap, fieldMap, typeMap;
         public Dictionary<string, string> resourceMap, shaderMap, goMap, ppMap, assetFileMap, sceneStemMap;
         public Dictionary<string, string> brandIdMap, asmMap, folderMap;   // v3.4
+        // v5.1: names sent to analytics (by position, see ObfAnalytics.Apply), sent + sensitive members, and every map that can rename a method
+        public Dictionary<string, string> eventMap, paramMap, sensitiveMap, memberMap = new Dictionary<string, string>();
+        public Dictionary<string, List<ObfSpan>> analyticsSpans;
+        public string AnalyticsAlias(ObfSpan sp) => (sp.role == ObfNameRole.Event ? eventMap : paramMap).TryGetValue(sp.text, out var v) ? v : null;
         public HashSet<string> serializedFieldNames;
         /// v3.4: strings a safety rule decided to keep (old names of disabled / review-only entries) — never rewritten inside literals.
         public HashSet<string> keepLiterals = new HashSet<string>(StringComparer.Ordinal);
@@ -56,7 +60,13 @@ namespace CodeObfuscator
             m.methodMap = s.renameMethods     ? res.Map(ObfCategory.Method)     : new Dictionary<string, string>();
             m.fieldMap  = s.renameFields      ? res.Map(ObfCategory.Field)      : new Dictionary<string, string>();
             m.brandIdMap = s.sweepBrandIdentifiers ? res.Map(ObfCategory.BrandIdentifier) : new Dictionary<string, string>();
-            foreach (var map in new[] { m.nsMap, m.classMap, m.enumMap, m.methodMap, m.fieldMap, m.brandIdMap })
+            m.sensitiveMap = s.renameSensitive ? res.Map(ObfCategory.SensitiveName) : new Dictionary<string, string>();
+            m.eventMap = s.aliasAnalytics ? res.Map(ObfCategory.AnalyticsEvent) : new Dictionary<string, string>();
+            m.paramMap = s.aliasAnalytics ? res.Map(ObfCategory.AnalyticsParam) : new Dictionary<string, string>();
+            m.analyticsSpans = res.analyticsSpans;
+            foreach (var v in m.eventMap.Values.Concat(m.paramMap.Values)) m.keepLiterals.Add(v);
+            foreach (var map in new[] { m.brandIdMap, m.sensitiveMap, m.methodMap }) foreach (var kv in map) m.memberMap[kv.Key] = kv.Value;
+            foreach (var map in new[] { m.nsMap, m.classMap, m.enumMap, m.methodMap, m.fieldMap, m.sensitiveMap, m.brandIdMap })
                 foreach (var kv in map)
                 {
                     if (m.idMap.TryGetValue(kv.Key, out var existing) && existing != kv.Value)
@@ -108,10 +118,13 @@ namespace CodeObfuscator
     public static class ObfTextTransforms
     {
         // ---------------- C# ----------------
-        public static string TransformCs(string orig, ObfApplyMaps m, List<string> warnings)
+        public static string TransformCs(string orig, ObfApplyMaps m, List<string> warnings, string path = null)
         {
             if (string.IsNullOrEmpty(orig)) return null;
             string txt = orig;
+            // first, while the offsets found by the scan still hold
+            if (path != null && m.analyticsSpans != null && m.analyticsSpans.TryGetValue(path, out var spans) && m.eventMap.Count + m.paramMap.Count > 0)
+                txt = ObfAnalytics.Apply(txt, spans, m.AnalyticsAlias, warnings, path);
             if (m.settings.stripComments) txt = ObfCSharpText.StripComments(txt);
 
             txt = RemapCallString(txt, @"Resources\.(?:Load|LoadAsync|LoadAll)\s*(?:<[^>\n]*>)?\s*\(\s*", m.resourceMap);
@@ -176,7 +189,12 @@ namespace CodeObfuscator
             if (!orig.StartsWith("%YAML")) { warnings.Add("binary-serialized (Edit ▸ Project Settings ▸ Editor ▸ Asset Serialization = Force Text), skipped: " + path); return null; }
             string txt = orig;
             if (m.goMap.Count > 0) txt = RemapGameObjectNames(txt, m.goMap);
-            if (m.methodMap.Count > 0) txt = ObfRegex.Replace(txt, @"(\bm_MethodName:\s*)(\w+)", mm => mm.Groups[1].Value + Map(m.methodMap, mm.Groups[2].Value));
+            if (m.memberMap.Count > 0)
+            {
+                txt = ObfRegex.Replace(txt, @"(\bm_MethodName:\s*)(\w+)", mm => mm.Groups[1].Value + MapMember(m.memberMap, mm.Groups[2].Value));
+                // v5.1: the same binding stored as a prefab override (propertyPath: …m_MethodName / value: BuyCoins)
+                txt = ObfRegex.Replace(txt, @"(\bpropertyPath:[^\r\n]*\.m_MethodName'?[ \t]*\r?\n[ \t]*value:[ \t]*)(\w+)", mm => mm.Groups[1].Value + MapMember(m.memberMap, mm.Groups[2].Value));
+            }
             if (m.typeMap.Count > 0)
             {
                 txt = ObfRegex.Replace(txt, @"(\bclass:\s*)([A-Za-z_]\w*)", mm => mm.Groups[1].Value + Map(m.classMap, mm.Groups[2].Value));
@@ -190,7 +208,6 @@ namespace CodeObfuscator
                     return nv == v ? mm.Value : mm.Groups[1].Value + nv + mm.Groups[3].Value;
                 });
             }
-            if (m.brandIdMap.Count > 0) txt = ObfRegex.Replace(txt, @"(\bm_MethodName:\s*)(\w+)", mm => mm.Groups[1].Value + Map(m.brandIdMap, mm.Groups[2].Value));
             if (m.asmMap.Count > 0) txt = RemapAssemblyNames(txt, m.asmMap);   // "Ns.Type, Acme.Orion" tails (v3.4)
             // v3.4.2: data-driven reflection. Tutorial step assets name a component FIELD to read (`TargetFieldName: m_SubType`),
             // an expected enum VALUE compared through ToString (`TargetFieldValue: PowerUp_1`, `Value: OneShot`) and an enum type
@@ -211,7 +228,7 @@ namespace CodeObfuscator
             if (string.IsNullOrEmpty(orig) || !orig.StartsWith("%YAML")) return null;
             string txt = orig;
             if (m.goMap.Count > 0) txt = ObfRegex.Replace(txt, @"(\b(?:path|m_Path):[ \t]*)([^\r\n]+)", mm => mm.Groups[1].Value + MapPath(m.goMap, mm.Groups[2].Value.Trim()));
-            if (m.methodMap.Count > 0) txt = ObfRegex.Replace(txt, @"(\bfunctionName:\s*)(\w+)", mm => mm.Groups[1].Value + Map(m.methodMap, mm.Groups[2].Value));
+            if (m.memberMap.Count > 0) txt = ObfRegex.Replace(txt, @"(\bfunctionName:\s*)(\w+)", mm => mm.Groups[1].Value + Map(m.memberMap, mm.Groups[2].Value));
             // animated script fields are bound by serialized field name ("attribute: speed" / "attribute: cfg.speed")
             if (m.idMap.Count > 0) txt = ObfRegex.Replace(txt, @"(\battribute:[ \t]*)([\w.]+)", mm => mm.Groups[1].Value + MapDotted(m.idMap, mm.Groups[2].Value));
             return txt == orig ? null : txt;
@@ -315,6 +332,9 @@ namespace CodeObfuscator
 
         // ---------------- helpers ----------------
         public static string Map(Dictionary<string, string> m, string s) => m.TryGetValue(s, out var v) ? v : s;
+        /// A UnityEvent can also call a property setter: "set_Coins".
+        public static string MapMember(Dictionary<string, string> m, string s) =>
+            s.StartsWith("set_") || s.StartsWith("get_") ? s.Substring(0, 4) + Map(m, s.Substring(4)) : Map(m, s);
         public static string MapDotted(Dictionary<string, string> m, string dotted) => string.Join(".", dotted.Split('.').Select(seg => Map(m, seg)));
         public static string MapPath(Dictionary<string, string> m, string path) => string.Join("/", path.Split('/').Select(seg => Map(m, seg)));
         // "Ns.Sub.Outer/Nested"  — namespaces + type names, Unity nests types with '/' and '+'

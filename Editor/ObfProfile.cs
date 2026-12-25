@@ -34,6 +34,13 @@ namespace CodeObfuscator
         public bool injectUnusedVars = true, stripComments = true, renameAssetFiles = true, brandPass = true;
         public bool detectBrandTerms = true, sweepBrandIdentifiers = true, renameAssemblies = true, syncClassLiterals = true, scrubSpine = true;
 
+        // ---- readable aliases for what reaches analytics (v5.1) ----
+        public bool aliasAnalytics = true, renameSensitive = true, readableCrashClasses = true;
+        public int readableScope = (int)ObfReadableScope.AnalyticsAndSensitive;
+        public string aliasWords = "# your own vocabulary, one per line, e.g.\n# booster => helper";
+        public string sensitiveWords = "# extra words that mark a name as sensitive, one per line";
+        public string analyticsCalls = "# analytics calls the scan does not find by itself, one per line, e.g.\n# MyTracker.Send(event, param, value)";
+
         // ---- safety limits + build gate ----
         public int perFileBudgetSec = 20, regexTimeoutSec = 5, totalBudgetMin = 90;
         public int buildGate = (int)ObfGateMode.Block;
@@ -154,6 +161,8 @@ namespace CodeObfuscator
             renameShaders = d.renameShaders; renameAssetFiles = d.renameAssetFiles; brandPass = d.brandPass;
             detectBrandTerms = d.detectBrandTerms; sweepBrandIdentifiers = d.sweepBrandIdentifiers; renameAssemblies = d.renameAssemblies;
             syncClassLiterals = d.syncClassLiterals; scrubSpine = d.scrubSpine;
+            // Conservative leaves member names and the strings a server receives alone
+            aliasAnalytics = renameSensitive = preset != ObfPreset.Conservative;
             switch (preset)
             {
                 case ObfPreset.Standard:
@@ -216,6 +225,10 @@ namespace CodeObfuscator
                 nameAdjectives = Lines(nameAdjectives).ToArray(),
                 nameVerbs = Lines(nameVerbs).ToArray(),
                 outputRoot = outputRoot ?? "",
+                aliasAnalytics = aliasAnalytics, renameSensitive = renameSensitive, readableCrashClasses = readableCrashClasses,
+                readableScope = (ObfReadableScope)readableScope,
+                aliasWords = Lines(aliasWords).ToArray(), sensitiveWords = Lines(sensitiveWords).ToArray(), analyticsCalls = Lines(analyticsCalls).ToArray(),
+                aliasLedger = ObfAliasLedger.Load(),
                 oldProductName = SafePlayer(() => PlayerSettings.productName),
                 oldCompanyName = SafePlayer(() => PlayerSettings.companyName),
 #pragma warning disable 618

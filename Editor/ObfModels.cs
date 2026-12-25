@@ -32,7 +32,12 @@ namespace CodeObfuscator
         BrandIdentifier,// any code identifier (property, event, override, parameter …) carrying a brand term — renamed regardless of the category toggles
         AssemblyName,   // .asmdef "name" (ships as Foo.dll + every assembly-qualified type name in the metadata)
         Folder,         // folders named after a namespace / assembly / brand term (Unity 6 IL2CPP embeds every script's project path)
-        BrandReview     // review-only: brand term inside a URL / package id / native class name / protected identifier — decide by hand
+        BrandReview,    // review-only: brand term inside a URL / package id / native class name / protected identifier — decide by hand
+        // ---- v5.1: what the project sends to Firebase / analytics, and sensitive names — readable aliases ----
+        AnalyticsEvent, // event names (string literals)
+        AnalyticsParam, // parameter names, user properties, Crashlytics keys (string literals)
+        SensitiveName,  // members / parameters / enum values that are sent or are sensitive — renamed regardless of the Field / Method toggles
+        AnalyticsReview // review-only: server-side keys, computed names, strings that are also used as lookup keys
     }
 
     public enum ObfRisk { Low, Medium, High }
@@ -48,6 +53,7 @@ namespace CodeObfuscator
         public ObfRisk risk;
         public bool enabled = true;
         public bool reviewOnly;
+        public bool optIn;                 // v5.1: only ticked by hand, never by "Select All" (standard Firebase names)
         public string note;
     }
 
@@ -69,6 +75,13 @@ namespace CodeObfuscator
         public HashSet<string> serializedFieldNames = new HashSet<string>(); // public or [SerializeField]
         /// v3.4: the brand terms the run works with — pair 'from' sides + explicit terms + auto-detected ones.
         public List<string> brandTerms = new List<string>();
+
+        // ---- v5.1 ----
+        public Dictionary<string, List<ObfSpan>> analyticsSpans = new Dictionary<string, List<ObfSpan>>(); // script path → names sent to analytics, by position
+        public Dictionary<string, string> readableWhy = new Dictionary<string, string>();                  // identifier / object / asset with a readable alias → why
+        public Dictionary<string, string> aliasKeys = new Dictionary<string, string>();                    // ledger key → alias, for the aliases file
+        public HashSet<string> protectedIds = new HashSet<string>();                                       // framework / SDK names (re-used by verification)
+        public bool crashlytics;
 
         /// Files the scanner had to give up on (per-file budget / regex timeout / read error) — "path | reason".
         public List<string> skipped = new List<string>();
@@ -116,13 +129,42 @@ namespace CodeObfuscator
         public string[] reconstructionMarkers = new string[0];// regex markers of the project's own game code
         public string[] nameNouns = new string[0], nameAdjectives = new string[0], nameVerbs = new string[0];
         public string outputRoot = "";
+        // ---- v5.1: readable aliases ----
+        public bool aliasAnalytics = true;       // rename event / parameter / property names sent to analytics
+        public bool renameSensitive = true;      // rename sent + sensitive members even when Fields / Methods are off
+        public bool readableCrashClasses = true; // project uses Crashlytics: every class may show up in a crash report
+        public ObfReadableScope readableScope = ObfReadableScope.AnalyticsAndSensitive;
+        public string[] aliasWords = new string[0], sensitiveWords = new string[0], analyticsCalls = new string[0];
+        public Dictionary<string, string> aliasLedger = new Dictionary<string, string>();
+
+        public bool CategoryOn(ObfCategory c)
+        {
+            switch (c)
+            {
+                case ObfCategory.Namespace: return renameNamespaces;
+                case ObfCategory.Class: return renameClasses;
+                case ObfCategory.EnumMember: return renameEnumMembers;
+                case ObfCategory.Method: return renameMethods;
+                case ObfCategory.Field: return renameFields;
+                case ObfCategory.ResourcePath: return remapResources;
+                case ObfCategory.Shader: return renameShaders;
+                case ObfCategory.SceneObject: return renameSceneObjects;
+                case ObfCategory.PlayerPrefsKey: return renamePlayerPrefs;
+                case ObfCategory.AssetFile: return renameAssetFiles;
+                case ObfCategory.BrandIdentifier: return sweepBrandIdentifiers;
+                case ObfCategory.AssemblyName: case ObfCategory.Folder: return renameAssemblies;
+                case ObfCategory.AnalyticsEvent: case ObfCategory.AnalyticsParam: return aliasAnalytics;
+                case ObfCategory.SensitiveName: return renameSensitive;
+                default: return true;
+            }
+        }
     }
 
     /// Facade over ObfProfile.Current (per-project JSON) — kept so the rest of the tool reads like v3.
     /// Setters save the profile only when the value actually changed (the window assigns every repaint).
     public static class ObfConfig
     {
-        public const string Version = "5.0.0";
+        public const string Version = "5.1.0";
 
         static ObfProfile Pf => ObfProfile.Current;
         static void Set<T>(ref T field, T value) where T : IEquatable<T>
@@ -149,6 +191,15 @@ namespace CodeObfuscator
         public static bool renameAssemblies      { get => Pf.renameAssemblies;      set => Set(ref Pf.renameAssemblies, value); }
         public static bool syncClassLiterals     { get => Pf.syncClassLiterals;     set => Set(ref Pf.syncClassLiterals, value); }
         public static bool scrubSpine            { get => Pf.scrubSpine;            set => Set(ref Pf.scrubSpine, value); }
+
+        // ---- readable aliases (v5.1) ----
+        public static bool aliasAnalytics       { get => Pf.aliasAnalytics;       set => Set(ref Pf.aliasAnalytics, value); }
+        public static bool renameSensitive      { get => Pf.renameSensitive;      set => Set(ref Pf.renameSensitive, value); }
+        public static bool readableCrashClasses { get => Pf.readableCrashClasses; set => Set(ref Pf.readableCrashClasses, value); }
+        public static ObfReadableScope readableScope { get => (ObfReadableScope)Pf.readableScope; set => Set(ref Pf.readableScope, (int)value); }
+        public static string AliasWordsText     { get => Pf.aliasWords;     set => Set(ref Pf.aliasWords, value ?? ""); }
+        public static string SensitiveWordsText { get => Pf.sensitiveWords; set => Set(ref Pf.sensitiveWords, value ?? ""); }
+        public static string AnalyticsCallsText { get => Pf.analyticsCalls; set => Set(ref Pf.analyticsCalls, value ?? ""); }
 
         // ---- safety limits ----
         public static int perFileBudgetSec  { get => Pf.perFileBudgetSec;  set => Set(ref Pf.perFileBudgetSec, Mathf.Clamp(value, 2, 600)); }

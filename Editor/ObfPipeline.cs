@@ -299,7 +299,7 @@ namespace CodeObfuscator
                 var r = new TextResult { orig = idx.Read(it.path) };
                 switch (it.kind)
                 {
-                    case "cs":     r.text = ObfTextTransforms.TransformCs(r.orig, maps, r.warnings); break;
+                    case "cs":     r.text = ObfTextTransforms.TransformCs(r.orig, maps, r.warnings, it.path); break;
                     case "shader": r.text = ObfTextTransforms.TransformShader(r.orig, maps); break;
                     case "yaml":   r.text = ObfTextTransforms.TransformYaml(r.orig, maps, r.warnings, it.path); break;
                     case "anim":   r.text = ObfTextTransforms.TransformAnim(r.orig, maps); break;
@@ -561,6 +561,15 @@ namespace CodeObfuscator
                     else i++;
                 }
             }
+            // v5.1: trace the analytics calls again — no original name may still be on its way to the SDK
+            if (maps.eventMap.Count + maps.paramMap.Count > 0)
+            {
+                prog.Set("Verify", "analytics names", 0, 0);
+                var again = ObfAnalytics.Analyze(cs.ToDictionary(f => f.path, f => idx.Read(f.path)), maps.settings.analyticsCalls, res.protectedIds, res.crashlytics, ct);
+                var targets = new HashSet<string>(maps.eventMap.Values.Concat(maps.paramMap.Values), StringComparer.Ordinal);
+                foreach (var kv in again.spans) foreach (var sp in kv.Value)
+                    if (maps.AnalyticsAlias(sp) != null && !targets.Contains(sp.text)) issues.Add("analytics name still original: \"" + sp.text + "\"  (" + kv.Key + ")");
+            }
             string rawNow = rawSb.ToString();
             foreach (var kv in maps.idMap)
                 if (ids.Contains(kv.Key)) issues.Add("identifier still present: " + kv.Key + "  (→ " + kv.Value + ")");
@@ -679,6 +688,7 @@ namespace CodeObfuscator
         {
             var j = _journal;
             File.WriteAllText(j.reportDir + "/change_map.json", ToJson(Result));
+            WriteLegend(j.reportDir + "/analytics_legend.csv", status == "Completed");
             File.WriteAllLines(j.reportDir + "/applied.txt", j.log);
             File.WriteAllLines(j.reportDir + "/warnings.txt", j.warnings.Count > 0 ? j.warnings : new List<string> { "none" });
             File.WriteAllLines(j.reportDir + "/verification.txt", j.verify.Count > 0 ? j.verify : new List<string> { "clean" });
@@ -698,6 +708,28 @@ namespace CodeObfuscator
                 "profile: " + ObfProfile.Current.name + " (" + ObfProfile.Path + ")",
                 "custom replacement rules: " + _s.customReplacements.Length + ", protected names: " + _s.protectedNames.Length + ", kept literals: " + _s.keepLiterals.Length
             });
+        }
+
+        /// v5.1: "what is stage_finish again?" — every readable alias with its original, sorted by alias. Also remembers the aliases
+        /// for the next build, so a name keeps its alias and a report does not split in two.
+        void WriteLegend(string path, bool remember)
+        {
+            string C(string x) => "\"" + (x ?? "").Replace("\"", "\"\"") + "\"";
+            var rows = new List<string>(); var used = new Dictionary<string, string>();
+            foreach (var e in Result.entries.Where(e => e.enabled && !e.reviewOnly && _s.CategoryOn(e.category) && !string.IsNullOrEmpty(e.newName) && e.newName != e.oldName)
+                                            .OrderBy(e => e.newName, StringComparer.OrdinalIgnoreCase))
+            {
+                bool str = e.category == ObfCategory.AnalyticsEvent || e.category == ObfCategory.AnalyticsParam;
+                if (!str && !Result.readableWhy.ContainsKey(e.category + "|" + e.oldName)) continue;
+                string old = e.category == ObfCategory.AssetFile ? Path.GetFileNameWithoutExtension(e.oldName) : e.oldName;
+                rows.Add(string.Join(",", C(e.newName), C(old), C(e.category.ToString()), C(str ? e.note : Result.readableWhy[e.category + "|" + e.oldName]), C(e.primaryPath)));
+                string key = str ? "str:" + old : e.category == ObfCategory.SceneObject ? "go:" + old : e.category == ObfCategory.AssetFile ? "as:" + old : "id:" + old;
+                if (str || Result.aliasKeys.ContainsKey(key)) used[key] = e.newName;   // the reviewed name, which may have been edited in the window
+            }
+            if (rows.Count == 0) return;
+            rows.Insert(0, "alias,original,kind,why,first_seen_in");
+            File.WriteAllLines(path, rows, new UTF8Encoding(true));   // BOM: opens correctly in Excel
+            if (remember) try { ObfAliasLedger.Merge(used); } catch (Exception ex) { _journal.warnings.Add("aliases file not written — the next build may use other aliases: " + ex.Message); }
         }
 
         // ---------------- helpers ----------------

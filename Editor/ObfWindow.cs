@@ -79,11 +79,22 @@ namespace CodeObfuscator
             }
 
             DrawProgress();
-            using (new EditorGUI.DisabledScope(Running)) DrawOptions();
+            // v5.1: one scroll view for settings + list, and the settings fold away when a scan is ready to review
+            if (Event.current.type == EventType.Layout && _res != _reviewed) { _reviewed = _res; _showSettings = _res == null; }
+            _scroll = EditorGUILayout.BeginScrollView(_scroll);
+            _showSettings = EditorGUILayout.Foldout(_showSettings, "Settings", true, EditorStyles.foldoutHeader);
+            if (_showSettings) using (new EditorGUI.DisabledScope(Running)) DrawOptions();
 
             EditorGUILayout.Space();
-            if (_res == null) return;
+            if (_res != null) DrawReview();
+            EditorGUILayout.EndScrollView();
+        }
 
+        bool _showSettings = true;
+        ScanResult _reviewed;
+
+        void DrawReview()
+        {
             using (new EditorGUILayout.HorizontalScope())
             {
                 if (GUILayout.Button("Select All", GUILayout.Width(80))) SetAll(true);
@@ -103,14 +114,14 @@ namespace CodeObfuscator
                 if (_showSkipped) foreach (var s in _res.skipped.Take(50)) EditorGUILayout.LabelField("   " + s, EditorStyles.miniLabel);
             }
 
-            _scroll = EditorGUILayout.BeginScrollView(_scroll);
+            var snap = ObfConfig.Snapshot();
             foreach (ObfCategory cat in Enum.GetValues(typeof(ObfCategory)))
             {
                 var items = _res.entries.Where(e => e.category == cat && Pass(e)).ToList();
                 if (items.Count == 0) continue;
-                if (!_fold.ContainsKey(cat)) _fold[cat] = cat == ObfCategory.Class || cat == ObfCategory.Namespace;
-                bool review = items[0].reviewOnly;
-                bool gated = !CategoryOn(cat);
+                if (!_fold.ContainsKey(cat)) _fold[cat] = cat == ObfCategory.Class || cat == ObfCategory.Namespace || cat == ObfCategory.AnalyticsEvent || cat == ObfCategory.AnalyticsParam;
+                bool review = items.All(e => e.reviewOnly);
+                bool gated = !snap.CategoryOn(cat);
 
                 using (new EditorGUILayout.HorizontalScope())
                 {
@@ -148,7 +159,6 @@ namespace CodeObfuscator
                 }
                 EditorGUI.indentLevel--;
             }
-            EditorGUILayout.EndScrollView();
         }
 
         void DrawInterruptedWarning()
@@ -185,27 +195,6 @@ namespace CodeObfuscator
             || e.oldName.IndexOf(_filter, StringComparison.OrdinalIgnoreCase) >= 0
             || (e.primaryPath ?? "").IndexOf(_filter, StringComparison.OrdinalIgnoreCase) >= 0;
 
-        static bool CategoryOn(ObfCategory c)
-        {
-            switch (c)
-            {
-                case ObfCategory.Namespace: return ObfConfig.renameNamespaces;
-                case ObfCategory.Class: return ObfConfig.renameClasses;
-                case ObfCategory.EnumMember: return ObfConfig.renameEnumMembers;
-                case ObfCategory.Method: return ObfConfig.renameMethods;
-                case ObfCategory.Field: return ObfConfig.renameFields;
-                case ObfCategory.ResourcePath: return ObfConfig.remapResources;
-                case ObfCategory.Shader: return ObfConfig.renameShaders;
-                case ObfCategory.SceneObject: return ObfConfig.renameSceneObjects;
-                case ObfCategory.PlayerPrefsKey: return ObfConfig.renamePlayerPrefs;
-                case ObfCategory.AssetFile: return ObfConfig.renameAssetFiles;
-                case ObfCategory.BrandIdentifier: return ObfConfig.sweepBrandIdentifiers;
-                case ObfCategory.AssemblyName: return ObfConfig.renameAssemblies;
-                case ObfCategory.Folder: return ObfConfig.renameAssemblies;
-                default: return true;
-            }
-        }
-
         void DrawOptions()
         {
             EditorGUILayout.Space();
@@ -240,6 +229,7 @@ namespace CodeObfuscator
                 EditorGUI.indentLevel--;
             }
 
+            DrawAnalytics();
             DrawBrand();
             DrawRules();
             DrawDetection();
@@ -256,6 +246,54 @@ namespace CodeObfuscator
                     if (GUILayout.Button("Reset to defaults", GUILayout.Width(130))) ObfConfig.ExcludeText = string.Join("\n", ObfConfig.DefaultExcludes);
                     EditorGUILayout.LabelField("Add any other SDK / asset-store folder here before scanning. The tool's own folder (" + ObfConfig.ToolFolder + ") is always excluded.", EditorStyles.miniLabel);
                 }
+            }
+        }
+
+        // ==========================================================================================
+        //  v5.1: readable aliases for what reaches Firebase / analytics
+        // ==========================================================================================
+        bool _showAnalytics = true;
+        string _try = "level_complete";
+        ObfReadable _preview; string _previewKey;
+
+        void DrawAnalytics()
+        {
+            EditorGUILayout.Space();
+            _showAnalytics = EditorGUILayout.Foldout(_showAnalytics, "Analytics & sensitive names — disguised, but still readable in your reports", true);
+            if (!_showAnalytics) return;
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                ObfConfig.aliasAnalytics = GUILayout.Toggle(ObfConfig.aliasAnalytics, new GUIContent("Event + parameter names", "Rename the event, parameter and user-property names the project sends (level_complete → stage_finish). Standard Firebase names, Remote Config keys and database paths are kept."), "Button");
+                ObfConfig.renameSensitive = GUILayout.Toggle(ObfConfig.renameSensitive, new GUIContent("Sent + sensitive members", "Rename variables whose value is sent and members with a sensitive word (coins, purchase, premium, token, ads …) even when Fields / Methods are off."), "Button");
+                ObfConfig.readableCrashClasses = GUILayout.Toggle(ObfConfig.readableCrashClasses, new GUIContent("Readable Crashlytics classes", "When the project uses Crashlytics every class can appear in a crash report: give all of them readable aliases. Off = only classes seen in analytics."), "Button");
+            }
+            ObfConfig.readableScope = (ObfReadableScope)EditorGUILayout.EnumPopup(new GUIContent("Readable aliases for", "Off: random names everywhere. Analytics: only what your reports show. AnalyticsAndSensitive: sensitive names too. Everything: all names (weakest protection)."), ObfConfig.readableScope);
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                using (new EditorGUILayout.VerticalScope())
+                {
+                    string t = Area("Word aliases  (word => alias)", "Your own vocabulary; overrides the built-in one.", ObfConfig.AliasWordsText, 44);
+                    if (t != ObfConfig.AliasWordsText) ObfConfig.AliasWordsText = t;
+                }
+                using (new EditorGUILayout.VerticalScope())
+                {
+                    string t = Area("Extra sensitive words", "One word per line; any member that contains it is renamed.", ObfConfig.SensitiveWordsText, 44);
+                    if (t != ObfConfig.SensitiveWordsText) ObfConfig.SensitiveWordsText = t;
+                }
+                using (new EditorGUILayout.VerticalScope())
+                {
+                    string t = Area("Extra analytics calls", "Calls the scan does not recognise, e.g. MyTracker.Send(event, param, value). Wrappers around Firebase are found automatically.", ObfConfig.AnalyticsCallsText, 44);
+                    if (t != ObfConfig.AnalyticsCallsText) ObfConfig.AnalyticsCallsText = t;
+                }
+            }
+            if (_preview == null || _previewKey != ObfConfig.AliasWordsText) { _previewKey = ObfConfig.AliasWordsText; _preview = new ObfReadable(ObfConfig.Snapshot(), _res != null ? _res.brandTerms : null); }
+            foreach (var p in _preview.problems) EditorGUILayout.HelpBox(p, MessageType.Warning);
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                _try = EditorGUILayout.TextField(new GUIContent("Try a name", "What the vocabulary makes of it."), _try);
+                EditorGUILayout.LabelField("→  " + (_preview.Alias(_try) ?? "(random name)"), GUILayout.Width(260));
+                using (new EditorGUI.DisabledScope(!System.IO.File.Exists(ObfAliasLedger.Path)))
+                    if (GUILayout.Button(new GUIContent("Saved aliases", "Aliases already used in a build are kept in this file so reports stay consistent. Delete a line to get a new alias."), GUILayout.Width(100))) EditorUtility.RevealInFinder(ObfAliasLedger.Path);
             }
         }
 
@@ -574,7 +612,7 @@ namespace CodeObfuscator
             _res = null;
         }
 
-        void SetAll(bool v) { foreach (var e in _res.entries) if (!e.reviewOnly) e.enabled = v; }
+        void SetAll(bool v) { foreach (var e in _res.entries) if (!e.reviewOnly && !(v && e.optIn)) e.enabled = v; }
         static string Trunc(string s, int n) => string.IsNullOrEmpty(s) || s.Length <= n ? s : s.Substring(0, n - 1) + "…";
     }
 }

@@ -326,7 +326,8 @@ namespace CodeObfuscator
                 var d = new Decl { lineStart = lineStart, insertAt = a, attributes = attrs.ToString() };
                 int t = 0;
                 while (t < tokens.Length && Modifiers.Contains(tokens[t])) { d.modifiers.Add(tokens[t]); t++; }
-                if (!d.hasAccessModifier) continue; // v2 semantics: only explicitly-scoped members
+                // explicitly-scoped members, plus "[SerializeField] int coins;" (v5.1: it was missed, so a rename lost its inspector value)
+                if (!d.hasAccessModifier && !d.attributes.Contains("SerializeField") && !d.attributes.Contains("SerializeReference")) continue;
                 if (tokens.Length - t < 2) continue; // type + name required
 
                 string last = tokens[tokens.Length - 1];

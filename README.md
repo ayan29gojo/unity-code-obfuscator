@@ -13,7 +13,7 @@ so one click restores the readable source. A pre-build gate refuses a player bui
 > (see [Honest limits](#honest-limits)).
 
 - Editor-only, zero runtime footprint, no third-party dependencies.
-- Unity **2021.3+** (developed on 6000.3).
+- Unity **2021.3+** (5.1 tested on 6000.7).
 
 ---
 
@@ -71,6 +71,8 @@ refuses).
 | Spine paths | on | `imagesPath` / `audioPath` (`C:/Users/<artist>/…`) blanked in `.skel` / `.skel.bytes` / JSON skeletons |
 | Strip comments | on | removes `//` and `/* */` |
 | Inject unused vars | on | one `private static int` per class |
+| Analytics events + params | on | the string literals that reach an analytics SDK, by position — the same text elsewhere is untouched ([details](#analytics--sensitive-names)) |
+| Sent + sensitive members | on | `[FormerlySerializedAs]`, UnityEvent / AnimationEvent bindings, `Invoke` / coroutine strings |
 | Enum members | off | guarded: skipped if another type owns a same-named member, or it is used as a string |
 | Fields | off | `[FormerlySerializedAs]` injected on every renamed serialized field; JSON-bound / reflected / event / static / const skipped |
 | Methods | off | textual and risky — coroutine / Invoke / SendMessage strings, UnityEvent `m_MethodName`, AnimationEvent `functionName` synced; interface members, overrides, Unity messages skipped |
@@ -79,6 +81,41 @@ refuses).
 assembly (engine, .NET, packages, SDKs), names read back by reflection (`GetMethod("…")`), every field of a JSON-bound
 type and every key of a `.json` / `.txt` data file, and whatever you list in the profile's `protectedNames` /
 `keepLiterals`.
+
+---
+
+## Analytics & sensitive names
+
+A random name is fine for code nobody looks at again, but useless in a report: `screen = "NovaLoader"` tells you nothing.
+What reaches Firebase, Crashlytics or another analytics SDK therefore gets a **readable alias**, built word by word:
+
+| Original | Alias |
+|---|---|
+| `level_complete` | `stage_finish` |
+| `coins_spent { price }` | `credits_used { price }` |
+| `ShopPanel` (sent with `GetType().Name`) | `StoreBoard` |
+| `isPremiumUser` | `isEliteMember` |
+
+Words that are not in the vocabulary lose their later vowels (`permission` → `permssn`). Add your own under
+**Word aliases** (`booster => helper`).
+
+- **Found automatically:** calls to Firebase, Crashlytics and other analytics SDKs, also through your own wrappers,
+  constants, dictionaries and names built at runtime. List anything it misses under **Extra analytics calls**.
+- **Google AdMob — always exactly as in Google's docs, never renamed:** the events `ad_impression`, `ad_click`, `ad_reward`,
+  `ad_query`, `ad_exposure`, `adunit_exposure`; their parameters (`ad_platform`, `ad_source`, `ad_unit_name`, `ad_format`,
+  `value`, `currency`, `ad_unit_code`, `reward_type`, `reward_value` …); the plugin's callbacks (`OnAdPaid`,
+  `OnAdImpressionRecorded`, `OnBannerAdLoaded` …); ad formats sent from an enum. Your *own* ad events (`ad_watched`) do get an alias.
+- **Kept:** standard Firebase names (`level_start`, `purchase`, `price` …; they feed built-in reports, tick them to
+  rename anyway), Remote Config keys, database paths, and names that also serve as a key elsewhere.
+- **Not changed:** text parameter *values*, such as `"end_screen"`. Class, enum and object names sent as values are.
+- **Stable:** aliases are remembered in `ProjectSettings/CodeObfuscator.aliases.json`. Commit it, or a vocabulary change
+  splits a report in two. `analytics_legend.csv` in the report folder translates every alias back. Keep both private.
+
+**Before the first release with 5.1:** a renamed event is a *new* event to Firebase. Update audiences, funnels, key events,
+Remote Config conditions and BigQuery queries that use the old name — or untick that event to keep it.
+
+**Trade-off:** a readable alias protects less than a random one. It defeats a search for `coins` or `premium`, but a person
+reading the dump can work it out. Turn off *Readable Crashlytics classes* or lower *Readable aliases for* if you need less.
 
 ---
 
@@ -157,7 +194,9 @@ before shipping.**
 
 - `CodeObfuscator_Backups/<stamp>/` — originals + `manifest.txt` (used by Restore)
 - `CodeObfuscator_Reports/<stamp>/` — `applied.txt`, `verification.txt`, `change_map.json` (**keep private**), `profile.json`, …
+- `CodeObfuscator_Reports/<stamp>/analytics_legend.csv` — readable alias → original name (**keep private**)
 - `ProjectSettings/CodeObfuscator.profile.json` — the profile (commit it)
+- `ProjectSettings/CodeObfuscator.aliases.json` — aliases already used (commit it, **keep private**)
 - `ProjectSettings/CodeObfuscator.state.json` — last-run summary read by the gate
 - `Library/CodeObfuscator/state.json` — per-machine state (never commit)
 
